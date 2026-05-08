@@ -1,5 +1,8 @@
 use bdk_core::{
-    bitcoin::{block::Header, BlockHash, OutPoint, Transaction, Txid},
+    bitcoin::{
+        block::Header, constants::genesis_block, BlockHash, CompactTarget, Network, OutPoint,
+        Target, Transaction, Txid,
+    },
     collections::{BTreeMap, HashMap, HashSet},
     spk_client::{
         FullScanRequest, FullScanResponse, SpkWithExpectedTxids, SyncRequest, SyncResponse,
@@ -12,6 +15,45 @@ use std::sync::{Arc, Mutex};
 
 /// We include a chain suffix of a certain length for the purpose of robustness.
 const CHAIN_SUFFIX_LENGTH: u32 = 8;
+
+/// Header timestamp cutoff for the recent-difficulty floor (2016-01-01 UTC).
+const CUTOFF_TIMESTAMP: u32 = 1_451_606_400;
+
+/// Compact-target encoding for the recent-difficulty floor (~69B difficulty).
+const MODERN_FLOOR_BITS: u32 = 0x18100000;
+
+/// Minimum proof-of-work for headers timestamped on or after [`CUTOFF_TIMESTAMP`].
+fn modern_floor() -> Target {
+    Target::from_compact(CompactTarget::from_consensus(MODERN_FLOOR_BITS))
+}
+
+/// Reject headers that don't meet [`modern_floor`] when timestamped at or after
+/// [`CUTOFF_TIMESTAMP`]. Older-timestamped headers bypass the floor.
+fn check_header_pow(header: &Header) -> Result<(), Error> {
+    // `Target::is_met_by` rather than `Header::validate_pow`: the latter also
+    // requires `header.target() == modern_floor()`, which we don't want.
+    if header.time >= CUTOFF_TIMESTAMP && !modern_floor().is_met_by(header.block_hash()) {
+        return Err(Error::Message(format!(
+            "header timestamped {} is below the recent-difficulty floor",
+            header.time,
+        )));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `chain_tip`'s base is the mainnet genesis block.
+///
+/// Used by [`BdkElectrumClient::full_scan`] and [`BdkElectrumClient::sync`] to decide whether
+/// to enforce [`check_header_pow`] on server-supplied headers. Returns `false` when `chain_tip`
+/// is `None` or the base block isn't pinned at mainnet genesis.
+fn is_mainnet_chain(chain_tip: Option<&CheckPoint>) -> bool {
+    let Some(cp) = chain_tip else { return false };
+    let base = cp
+        .iter()
+        .last()
+        .expect("CheckPoint chain is non-empty by construction");
+    base.height() == 0 && base.hash() == genesis_block(Network::Bitcoin).block_hash()
+}
 
 /// Wrapper around an [`electrum_client::ElectrumApi`] which includes an internal in-memory
 /// transaction cache to avoid re-fetching already downloaded transactions.
@@ -28,7 +70,11 @@ pub struct BdkElectrumClient<E> {
 }
 
 impl<E: ElectrumApi> BdkElectrumClient<E> {
-    /// Creates a new bdk client from a [`electrum_client::ElectrumApi`]
+    /// Creates a new bdk client from a [`electrum_client::ElectrumApi`].
+    ///
+    /// The recent-difficulty header floor is enforced on a per-request basis when the
+    /// request's `chain_tip` is anchored at the Bitcoin mainnet genesis block. Requests
+    /// with no `chain_tip`, or whose `chain_tip` is anchored elsewhere, bypass the floor.
     pub fn new(client: E) -> Self {
         Self {
             inner: client,
@@ -127,8 +173,10 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
         let mut request: FullScanRequest<K> = request.into();
         let start_time = request.start_time();
 
-        let tip_and_latest_blocks = match request.chain_tip() {
-            Some(chain_tip) => Some(fetch_tip_and_latest_blocks(&self.inner, chain_tip)?),
+        let chain_tip = request.chain_tip();
+        let enforce_pow_floor = is_mainnet_chain(chain_tip.as_ref());
+        let tip_and_latest_blocks = match chain_tip {
+            Some(cp) => Some(fetch_tip_and_latest_blocks(&self.inner, cp)?),
             None => None,
         };
 
@@ -159,7 +207,7 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
         }
 
         if !pending_anchors.is_empty() {
-            let anchors = self.batch_fetch_anchors(&pending_anchors)?;
+            let anchors = self.batch_fetch_anchors(&pending_anchors, enforce_pow_floor)?;
             for (txid, anchor) in anchors {
                 tx_update.anchors.insert((anchor, txid));
             }
@@ -212,8 +260,10 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
         let mut request: SyncRequest<I> = request.into();
         let start_time = request.start_time();
 
-        let tip_and_latest_blocks = match request.chain_tip() {
-            Some(chain_tip) => Some(fetch_tip_and_latest_blocks(&self.inner, chain_tip)?),
+        let chain_tip = request.chain_tip();
+        let enforce_pow_floor = is_mainnet_chain(chain_tip.as_ref());
+        let tip_and_latest_blocks = match chain_tip {
+            Some(cp) => Some(fetch_tip_and_latest_blocks(&self.inner, cp)?),
             None => None,
         };
 
@@ -250,7 +300,7 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
         }
 
         if !pending_anchors.is_empty() {
-            let anchors = self.batch_fetch_anchors(&pending_anchors)?;
+            let anchors = self.batch_fetch_anchors(&pending_anchors, enforce_pow_floor)?;
             for (txid, anchor) in anchors {
                 tx_update.anchors.insert((anchor, txid));
             }
@@ -485,9 +535,13 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
     }
 
     /// Batch validate Merkle proofs, cache each confirmation anchor, and return them.
+    ///
+    /// `enforce_pow_floor` controls whether server-supplied headers are checked against the
+    /// recent-difficulty floor before they enter the cache; see [`is_mainnet_chain`].
     fn batch_fetch_anchors(
         &self,
         txs_with_heights: &[(Txid, usize)],
+        enforce_pow_floor: bool,
     ) -> Result<Vec<(Txid, ConfirmationBlockTime)>, Error> {
         let mut results = Vec::with_capacity(txs_with_heights.len());
         let mut to_fetch = Vec::new();
@@ -516,6 +570,9 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
             if !missing_heights.is_empty() {
                 let headers = self.inner.batch_block_header(missing_heights.clone())?;
                 for (height, header) in missing_heights.into_iter().zip(headers) {
+                    if enforce_pow_floor {
+                        check_header_pow(&header)?;
+                    }
                     height_to_hash.insert(height, header.block_hash());
                     cache.insert(height, header);
                 }
@@ -552,6 +609,9 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
                 electrum_client::utils::validate_merkle_proof(&txid, &header.merkle_root, &proof);
             if !valid {
                 header = self.inner.block_header(height)?;
+                if enforce_pow_floor {
+                    check_header_pow(&header)?;
+                }
                 self.block_header_cache
                     .lock()
                     .unwrap()
@@ -711,14 +771,115 @@ fn chain_update(
 #[allow(unused_imports)]
 mod test {
     use crate::{bdk_electrum_client::TxUpdate, electrum_client::ElectrumApi, BdkElectrumClient};
+    use bdk_chain::bitcoin::block::{Header, Version};
+    use bdk_chain::bitcoin::consensus::deserialize;
+    use bdk_chain::bitcoin::hashes::Hash;
     use bdk_chain::bitcoin::Amount;
-    use bdk_chain::bitcoin::{constants, Network, OutPoint, ScriptBuf, Transaction, TxIn};
+    use bdk_chain::bitcoin::{
+        constants, BlockHash, CompactTarget, Network, OutPoint, ScriptBuf, Transaction, TxIn,
+        TxMerkleNode,
+    };
     use bdk_chain::CheckPoint;
     use bdk_core::{collections::BTreeMap, spk_client::SyncRequest};
     use bdk_testenv::{anyhow, utils::new_tx, TestEnv};
     use core::time::Duration;
     use electrum_client::Error as ElectrumError;
     use std::sync::Arc;
+
+    fn synthetic_header(time: u32) -> Header {
+        Header {
+            version: Version::default(),
+            prev_blockhash: BlockHash::all_zeros(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time,
+            bits: CompactTarget::from_consensus(0x1d00ffff),
+            nonce: 0,
+        }
+    }
+
+    /// Mainnet block 850,000 (Jun 2024, post-cutoff, difficulty ~83T).
+    const MAINNET_BLOCK_850000_HEADER: [u8; 80] = [
+        0x00, 0x80, 0xbb, 0x2b, 0x13, 0xb3, 0x15, 0x27, 0x52, 0xd9, 0xcf, 0x2a, 0x36, 0xfc, 0xd1,
+        0x6d, 0x78, 0xf6, 0x42, 0x69, 0xd8, 0x47, 0x93, 0x2f, 0x07, 0x6b, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd5, 0x1a, 0x6b, 0xd6, 0x69, 0xcf, 0x6b, 0xc3, 0x02,
+        0x69, 0xa2, 0x59, 0xc2, 0x91, 0x8e, 0x63, 0x19, 0x26, 0x9f, 0xc1, 0x5f, 0x02, 0x0a, 0x82,
+        0xdd, 0xd6, 0xa5, 0xfd, 0xc1, 0xf5, 0xcf, 0x71, 0xca, 0x61, 0x80, 0x66, 0x25, 0x5d, 0x03,
+        0x17, 0x6a, 0xb0, 0xfb, 0x7c,
+    ];
+
+    #[test]
+    fn check_header_pow_bypasses_pre_cutoff() {
+        let h = synthetic_header(super::CUTOFF_TIMESTAMP - 1);
+        assert!(super::check_header_pow(&h).is_ok());
+    }
+
+    #[test]
+    fn check_header_pow_rejects_recent_below_floor() {
+        let h = synthetic_header(super::CUTOFF_TIMESTAMP);
+        assert!(super::check_header_pow(&h).is_err());
+    }
+
+    #[test]
+    fn check_header_pow_accepts_real_mainnet_header() {
+        let h: Header = deserialize(&MAINNET_BLOCK_850000_HEADER).unwrap();
+        assert!(super::check_header_pow(&h).is_ok());
+    }
+
+    #[test]
+    fn is_mainnet_chain_returns_false_when_chain_tip_is_none() {
+        assert!(!super::is_mainnet_chain(None));
+    }
+
+    #[test]
+    fn is_mainnet_chain_returns_true_for_mainnet_genesis_at_base() {
+        let mainnet_genesis = constants::genesis_block(Network::Bitcoin).block_hash();
+        let cp = CheckPoint::new(0, mainnet_genesis);
+        assert!(super::is_mainnet_chain(Some(&cp)));
+    }
+
+    #[test]
+    fn is_mainnet_chain_returns_false_for_testnet_genesis_at_base() {
+        let testnet_genesis = constants::genesis_block(Network::Testnet).block_hash();
+        let cp = CheckPoint::new(0, testnet_genesis);
+        assert!(!super::is_mainnet_chain(Some(&cp)));
+    }
+
+    #[test]
+    fn is_mainnet_chain_returns_false_when_base_not_at_genesis_height() {
+        // Defensive: LocalChain prevents this in standard usage, but the helper handles
+        // a manually-constructed non-anchored chain.
+        let mainnet_genesis = constants::genesis_block(Network::Bitcoin).block_hash();
+        let cp = CheckPoint::new(850_000, mainnet_genesis);
+        assert!(!super::is_mainnet_chain(Some(&cp)));
+    }
+
+    #[test]
+    fn is_mainnet_chain_detects_real_mainnet_local_chain() {
+        use bdk_chain::local_chain::LocalChain;
+        let (chain, _) =
+            LocalChain::from_genesis(constants::genesis_block(Network::Bitcoin).block_hash());
+        assert!(super::is_mainnet_chain(Some(&chain.tip())));
+    }
+
+    #[test]
+    fn is_mainnet_chain_does_not_detect_real_testnet_local_chain() {
+        use bdk_chain::local_chain::LocalChain;
+        let (chain, _) =
+            LocalChain::from_genesis(constants::genesis_block(Network::Testnet).block_hash());
+        assert!(!super::is_mainnet_chain(Some(&chain.tip())));
+    }
+
+    #[test]
+    fn is_mainnet_chain_detects_mainnet_after_chain_extension() {
+        // After extending a mainnet LocalChain with additional blocks, detection should still
+        // succeed: `iter().last()` continues to walk back to the mainnet genesis.
+        use bdk_chain::local_chain::LocalChain;
+        let (mut chain, _) =
+            LocalChain::from_genesis(constants::genesis_block(Network::Bitcoin).block_hash());
+        chain.insert_block(100_000, BlockHash::all_zeros()).unwrap();
+        chain.insert_block(200_000, BlockHash::all_zeros()).unwrap();
+        assert!(super::is_mainnet_chain(Some(&chain.tip())));
+    }
 
     #[cfg(feature = "default")]
     #[test]
@@ -823,7 +984,7 @@ mod test {
         env.wait_until_electrum_sees_block(Duration::from_secs(6))?;
 
         // Calling `batch_fetch_anchors` should fetch new header, replacing the pre-reorg header.
-        let anchors = electrum_client.batch_fetch_anchors(&[(txid, height as usize)])?;
+        let anchors = electrum_client.batch_fetch_anchors(&[(txid, height as usize)], false)?;
         assert_eq!(anchors.len(), 1);
 
         let new_header = electrum_client.inner.block_header(height as usize)?;
