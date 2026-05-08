@@ -95,7 +95,7 @@ pub fn test_sync_performance(c: &mut Criterion) {
         c.bench_function("sync_with_electrum", move |b| {
             b.iter(|| {
                 sync_with_electrum(
-                    &BdkElectrumClient::new(&electrum_client),
+                    &BdkElectrumClient::new(&electrum_client, Network::Regtest),
                     &spks,
                     &genesis_cp,
                 )
@@ -107,6 +107,7 @@ pub fn test_sync_performance(c: &mut Criterion) {
     {
         let client = BdkElectrumClient::new(
             electrum_client::Client::new(env.electrsd.electrum_url.as_str()).unwrap(),
+            Network::Regtest,
         );
         c.bench_function("sync_with_electrum_cached", move |b| {
             b.iter(|| sync_with_electrum(&client, &spks, &genesis_cp).expect("must not error"))

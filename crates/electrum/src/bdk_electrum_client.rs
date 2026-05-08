@@ -1,5 +1,5 @@
 use bdk_core::{
-    bitcoin::{block::Header, BlockHash, OutPoint, Transaction, Txid},
+    bitcoin::{block::Header, BlockHash, CompactTarget, Network, OutPoint, Target, Transaction, Txid},
     collections::{BTreeMap, HashMap, HashSet},
     spk_client::{
         FullScanRequest, FullScanResponse, SpkWithExpectedTxids, SyncRequest, SyncResponse,
@@ -8,10 +8,36 @@ use bdk_core::{
 };
 use electrum_client::{ElectrumApi, Error, HeaderNotification};
 use std::convert::TryInto;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// We include a chain suffix of a certain length for the purpose of robustness.
 const CHAIN_SUFFIX_LENGTH: u32 = 8;
+
+/// Header timestamp cutoff for the recent-difficulty floor (2016-01-01 UTC).
+const CUTOFF_TIMESTAMP: u32 = 1_451_606_400;
+
+/// Minimum proof-of-work for headers timestamped on or after [`CUTOFF_TIMESTAMP`].
+/// Difficulty ~69B
+///
+/// `Target::from_compact` is not const-callable in `rust-bitcoin` 0.32, so this
+/// is a [`LazyLock`] rather than a `const`.
+static MODERN_FLOOR: LazyLock<Target> = LazyLock::new(|| {
+    Target::from_compact(CompactTarget::from_consensus(0x18100000))
+});
+
+/// Reject headers that don't meet [`MODERN_FLOOR`] when timestamped at or after
+/// [`CUTOFF_TIMESTAMP`]. Older-timestamped headers bypass the floor.
+fn check_header_pow(header: &Header) -> Result<(), Error> {
+    // `Target::is_met_by` rather than `Header::validate_pow`: the latter also
+    // requires `header.target() == MODERN_FLOOR`, which we don't want.
+    if header.time >= CUTOFF_TIMESTAMP && !MODERN_FLOOR.is_met_by(header.block_hash()) {
+        return Err(Error::Message(format!(
+            "header timestamped {} is below the recent-difficulty floor (client constructed for mainnet)",
+            header.time,
+        )));
+    }
+    Ok(())
+}
 
 /// Wrapper around an [`electrum_client::ElectrumApi`] which includes an internal in-memory
 /// transaction cache to avoid re-fetching already downloaded transactions.
@@ -19,6 +45,8 @@ const CHAIN_SUFFIX_LENGTH: u32 = 8;
 pub struct BdkElectrumClient<E> {
     /// The internal [`electrum_client::ElectrumApi`]
     pub inner: E,
+    /// Whether to enforce the recent-difficulty header floor.
+    pow_floor: bool,
     /// The transaction cache
     tx_cache: Mutex<HashMap<Txid, Arc<Transaction>>>,
     /// The header cache
@@ -28,10 +56,14 @@ pub struct BdkElectrumClient<E> {
 }
 
 impl<E: ElectrumApi> BdkElectrumClient<E> {
-    /// Creates a new bdk client from a [`electrum_client::ElectrumApi`]
-    pub fn new(client: E) -> Self {
+    /// Creates a new bdk client from a [`electrum_client::ElectrumApi`].
+    ///
+    /// The recent-difficulty header floor is enforced when `network == Network::Bitcoin`;
+    /// on other networks it is a no-op.
+    pub fn new(client: E, network: Network) -> Self {
         Self {
             inner: client,
+            pow_floor: network == Network::Bitcoin,
             tx_cache: Default::default(),
             block_header_cache: Default::default(),
             anchor_cache: Default::default(),
@@ -516,6 +548,9 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
             if !missing_heights.is_empty() {
                 let headers = self.inner.batch_block_header(missing_heights.clone())?;
                 for (height, header) in missing_heights.into_iter().zip(headers) {
+                    if self.pow_floor {
+                        check_header_pow(&header)?;
+                    }
                     height_to_hash.insert(height, header.block_hash());
                     cache.insert(height, header);
                 }
@@ -552,6 +587,9 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
                 electrum_client::utils::validate_merkle_proof(&txid, &header.merkle_root, &proof);
             if !valid {
                 header = self.inner.block_header(height)?;
+                if self.pow_floor {
+                    check_header_pow(&header)?;
+                }
                 self.block_header_cache
                     .lock()
                     .unwrap()
@@ -711,8 +749,14 @@ fn chain_update(
 #[allow(unused_imports)]
 mod test {
     use crate::{bdk_electrum_client::TxUpdate, electrum_client::ElectrumApi, BdkElectrumClient};
+    use bdk_chain::bitcoin::block::{Header, Version};
+    use bdk_chain::bitcoin::consensus::deserialize;
+    use bdk_chain::bitcoin::hashes::Hash;
     use bdk_chain::bitcoin::Amount;
-    use bdk_chain::bitcoin::{constants, Network, OutPoint, ScriptBuf, Transaction, TxIn};
+    use bdk_chain::bitcoin::{
+        constants, BlockHash, CompactTarget, Network, OutPoint, ScriptBuf, Transaction, TxIn,
+        TxMerkleNode,
+    };
     use bdk_chain::CheckPoint;
     use bdk_core::{collections::BTreeMap, spk_client::SyncRequest};
     use bdk_testenv::{anyhow, utils::new_tx, TestEnv};
@@ -720,13 +764,52 @@ mod test {
     use electrum_client::Error as ElectrumError;
     use std::sync::Arc;
 
+    fn synthetic_header(time: u32) -> Header {
+        Header {
+            version: Version::default(),
+            prev_blockhash: BlockHash::all_zeros(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time,
+            bits: CompactTarget::from_consensus(0x1d00ffff),
+            nonce: 0,
+        }
+    }
+
+    /// Mainnet block 850,000 (Jun 2024, post-cutoff, difficulty ~83T).
+    const MAINNET_BLOCK_850000_HEADER: [u8; 80] = [
+        0x00, 0x80, 0xbb, 0x2b, 0x13, 0xb3, 0x15, 0x27, 0x52, 0xd9, 0xcf, 0x2a, 0x36, 0xfc, 0xd1,
+        0x6d, 0x78, 0xf6, 0x42, 0x69, 0xd8, 0x47, 0x93, 0x2f, 0x07, 0x6b, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd5, 0x1a, 0x6b, 0xd6, 0x69, 0xcf, 0x6b, 0xc3, 0x02,
+        0x69, 0xa2, 0x59, 0xc2, 0x91, 0x8e, 0x63, 0x19, 0x26, 0x9f, 0xc1, 0x5f, 0x02, 0x0a, 0x82,
+        0xdd, 0xd6, 0xa5, 0xfd, 0xc1, 0xf5, 0xcf, 0x71, 0xca, 0x61, 0x80, 0x66, 0x25, 0x5d, 0x03,
+        0x17, 0x6a, 0xb0, 0xfb, 0x7c,
+    ];
+
+    #[test]
+    fn check_header_pow_bypasses_pre_cutoff() {
+        let h = synthetic_header(super::CUTOFF_TIMESTAMP - 1);
+        assert!(super::check_header_pow(&h).is_ok());
+    }
+
+    #[test]
+    fn check_header_pow_rejects_recent_below_floor() {
+        let h = synthetic_header(super::CUTOFF_TIMESTAMP);
+        assert!(super::check_header_pow(&h).is_err());
+    }
+
+    #[test]
+    fn check_header_pow_accepts_real_mainnet_header() {
+        let h: Header = deserialize(&MAINNET_BLOCK_850000_HEADER).unwrap();
+        assert!(super::check_header_pow(&h).is_ok());
+    }
+
     #[cfg(feature = "default")]
     #[test]
     fn test_fetch_prev_txout_with_coinbase() {
         let env = TestEnv::new().unwrap();
         let electrum_client =
             electrum_client::Client::new(env.electrsd.electrum_url.as_str()).unwrap();
-        let client = BdkElectrumClient::new(electrum_client);
+        let client = BdkElectrumClient::new(electrum_client, Network::Regtest);
 
         // Create a coinbase transaction.
         let coinbase_tx = Transaction {
@@ -756,7 +839,7 @@ mod test {
     fn test_sync_wrong_network_error() -> anyhow::Result<()> {
         let env = TestEnv::new()?;
         let client = electrum_client::Client::new(env.electrsd.electrum_url.as_str()).unwrap();
-        let electrum_client = BdkElectrumClient::new(client);
+        let electrum_client = BdkElectrumClient::new(client, Network::Regtest);
 
         let _ = env.mine_blocks(1, None).unwrap();
 
@@ -792,7 +875,7 @@ mod test {
     fn test_batch_fetch_anchors_reorg_uses_new_hash() -> anyhow::Result<()> {
         let env = TestEnv::new()?;
         let client = electrum_client::Client::new(env.electrsd.electrum_url.as_str()).unwrap();
-        let electrum_client = BdkElectrumClient::new(client);
+        let electrum_client = BdkElectrumClient::new(client, Network::Regtest);
 
         env.mine_blocks(101, None)?;
 

@@ -104,7 +104,7 @@ pub fn detect_receive_tx_cancel() -> anyhow::Result<()> {
     let env = TestEnv::new()?;
     let rpc_client = env.rpc_client();
     let electrum_client = electrum_client::Client::new(env.electrsd.electrum_url.as_str())?;
-    let client = BdkElectrumClient::new(electrum_client);
+    let client = BdkElectrumClient::new(electrum_client, bdk_chain::bitcoin::Network::Regtest);
 
     let mut graph = IndexedTxGraph::<ConfirmationBlockTime, _>::new(SpkTxOutIndex::<()>::default());
     let (chain, _) = LocalChain::from_genesis(env.genesis_hash()?);
@@ -280,7 +280,7 @@ pub fn chained_mempool_tx_sync() -> anyhow::Result<()> {
         "must find tx with negative height"
     );
 
-    let client = BdkElectrumClient::new(electrum_client);
+    let client = BdkElectrumClient::new(electrum_client, bdk_chain::bitcoin::Network::Regtest);
     let req = SyncRequest::builder()
         .spks(core::iter::once(tracked_addr.script_pubkey()))
         .build();
@@ -299,7 +299,7 @@ pub fn chained_mempool_tx_sync() -> anyhow::Result<()> {
 pub fn test_update_tx_graph_without_keychain() -> anyhow::Result<()> {
     let env = TestEnv::new()?;
     let electrum_client = electrum_client::Client::new(env.electrsd.electrum_url.as_str())?;
-    let client = BdkElectrumClient::new(electrum_client);
+    let client = BdkElectrumClient::new(electrum_client, bdk_chain::bitcoin::Network::Regtest);
 
     let receive_address0 =
         Address::from_str("bcrt1qc6fweuf4xjvz4x3gx3t9e0fh4hvqyu2qw4wvxm")?.assume_checked();
@@ -398,7 +398,7 @@ pub fn test_update_tx_graph_without_keychain() -> anyhow::Result<()> {
 pub fn test_update_tx_graph_stop_gap() -> anyhow::Result<()> {
     let env = TestEnv::new()?;
     let electrum_client = electrum_client::Client::new(env.electrsd.electrum_url.as_str())?;
-    let client = BdkElectrumClient::new(electrum_client);
+    let client = BdkElectrumClient::new(electrum_client, bdk_chain::bitcoin::Network::Regtest);
     let _block_hashes = env.mine_blocks(101, None)?;
 
     let addresses = test_addresses();
@@ -502,7 +502,7 @@ pub fn test_update_tx_graph_stop_gap() -> anyhow::Result<()> {
 pub fn test_stop_gap_past_last_revealed() -> anyhow::Result<()> {
     let env = TestEnv::new()?;
     let electrum_client = electrum_client::Client::new(env.electrsd.electrum_url.as_str())?;
-    let client = BdkElectrumClient::new(electrum_client);
+    let client = BdkElectrumClient::new(electrum_client, bdk_chain::bitcoin::Network::Regtest);
     let _block_hashes = env.mine_blocks(101, None)?;
 
     let addresses = test_addresses();
@@ -558,7 +558,7 @@ fn test_sync() -> anyhow::Result<()> {
 
     let env = TestEnv::new()?;
     let electrum_client = electrum_client::Client::new(env.electrsd.electrum_url.as_str())?;
-    let client = BdkElectrumClient::new(electrum_client);
+    let client = BdkElectrumClient::new(electrum_client, bdk_chain::bitcoin::Network::Regtest);
 
     // Setup addresses.
     let addr_to_mine = env.bitcoind.client.new_address()?;
@@ -698,7 +698,7 @@ fn tx_can_become_unconfirmed_after_reorg() -> anyhow::Result<()> {
 
     let env = TestEnv::new()?;
     let electrum_client = electrum_client::Client::new(env.electrsd.electrum_url.as_str())?;
-    let client = BdkElectrumClient::new(electrum_client);
+    let client = BdkElectrumClient::new(electrum_client, bdk_chain::bitcoin::Network::Regtest);
 
     // Setup addresses.
     let addr_to_mine = env.bitcoind.client.new_address()?;
@@ -785,7 +785,7 @@ fn tx_can_become_unconfirmed_after_reorg() -> anyhow::Result<()> {
 fn test_sync_with_coinbase() -> anyhow::Result<()> {
     let env = TestEnv::new()?;
     let electrum_client = electrum_client::Client::new(env.electrsd.electrum_url.as_str())?;
-    let client = BdkElectrumClient::new(electrum_client);
+    let client = BdkElectrumClient::new(electrum_client, bdk_chain::bitcoin::Network::Regtest);
 
     // Setup address.
     let spk_to_track = ScriptBuf::new_p2wsh(&WScriptHash::all_zeros());
@@ -821,7 +821,7 @@ fn test_check_fee_calculation() -> anyhow::Result<()> {
     const FEE_AMOUNT: Amount = Amount::from_sat(1650);
     let env = TestEnv::new()?;
     let electrum_client = electrum_client::Client::new(env.electrsd.electrum_url.as_str())?;
-    let client = BdkElectrumClient::new(electrum_client);
+    let client = BdkElectrumClient::new(electrum_client, bdk_chain::bitcoin::Network::Regtest);
 
     let spk_to_track = ScriptBuf::new_p2wsh(&WScriptHash::all_zeros());
     let addr_to_track = Address::from_script(&spk_to_track, bdk_chain::bitcoin::Network::Regtest)?;

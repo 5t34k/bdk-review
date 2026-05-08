@@ -124,7 +124,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
 
-    let client = BdkElectrumClient::new(electrum_cmd.electrum_args().client(network)?);
+    let client = BdkElectrumClient::new(electrum_cmd.electrum_args().client(network)?, network);
 
     // Tell the electrum client about the txs and anchors we've already got locally so it doesn't
     // re-download .them
