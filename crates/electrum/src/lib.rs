@@ -20,6 +20,7 @@
 #![warn(missing_docs)]
 
 mod bdk_electrum_client;
+mod header_checkpoints;
 pub use bdk_electrum_client::*;
 
 pub use bdk_core;

@@ -1,3 +1,4 @@
+use crate::header_checkpoints;
 use bdk_core::{
     bitcoin::{
         block::Header,
@@ -131,7 +132,8 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
         let mut request: FullScanRequest<K> = request.into();
         let start_time = request.start_time();
 
-        let tip_and_latest_blocks = match request.chain_tip() {
+        let chain_tip = request.chain_tip();
+        let tip_and_latest_blocks = match chain_tip.clone() {
             Some(chain_tip) => Some(fetch_tip_and_latest_blocks(&self.inner, chain_tip)?),
             None => None,
         };
@@ -163,7 +165,8 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
         }
 
         if !pending_anchors.is_empty() {
-            let anchors = self.batch_fetch_anchors(&pending_anchors)?;
+            let verify_headers = header_checkpoints::should_verify(chain_tip.as_ref());
+            let anchors = self.batch_fetch_anchors(&pending_anchors, verify_headers)?;
             for (txid, anchor) in anchors {
                 tx_update.anchors.insert((anchor, txid));
             }
@@ -216,7 +219,8 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
         let mut request: SyncRequest<I> = request.into();
         let start_time = request.start_time();
 
-        let tip_and_latest_blocks = match request.chain_tip() {
+        let chain_tip = request.chain_tip();
+        let tip_and_latest_blocks = match chain_tip.clone() {
             Some(chain_tip) => Some(fetch_tip_and_latest_blocks(&self.inner, chain_tip)?),
             None => None,
         };
@@ -254,7 +258,8 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
         }
 
         if !pending_anchors.is_empty() {
-            let anchors = self.batch_fetch_anchors(&pending_anchors)?;
+            let verify_headers = header_checkpoints::should_verify(chain_tip.as_ref());
+            let anchors = self.batch_fetch_anchors(&pending_anchors, verify_headers)?;
             for (txid, anchor) in anchors {
                 tx_update.anchors.insert((anchor, txid));
             }
@@ -516,9 +521,13 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
     }
 
     /// Batch validate Merkle proofs, cache each confirmation anchor, and return them.
+    ///
+    /// When `verify` is set, every server-supplied header is verified against the mainnet
+    /// checkpoint table before it enters the header cache; see [`header_checkpoints`].
     fn batch_fetch_anchors(
         &self,
         txs_with_heights: &[(Txid, usize)],
+        verify: bool,
     ) -> Result<Vec<(Txid, ConfirmationBlockTime)>, Error> {
         let mut results = Vec::with_capacity(txs_with_heights.len());
         let mut to_fetch = Vec::new();
@@ -535,21 +544,38 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
         {
             let mut cache = self.block_header_cache.lock().unwrap();
 
-            let mut missing_heights = Vec::new();
-            for &height in &needed_heights {
-                if let Some(header) = cache.get(&height) {
-                    height_to_hash.insert(height, header.block_hash());
-                } else {
-                    missing_heights.push(height);
+            let missing_heights: Vec<u32> = needed_heights
+                .iter()
+                .copied()
+                .filter(|h| !cache.contains_key(h))
+                .collect();
+
+            if verify {
+                // Verified headers are populated a whole 2016-block chunk at a time, so a
+                // missing height may already be present by the time we reach it.
+                for height in missing_heights {
+                    if cache.contains_key(&height) {
+                        continue;
+                    }
+                    for (h, header) in
+                        header_checkpoints::fetch_verified_headers(&self.inner, height)?
+                    {
+                        cache.insert(h, header);
+                    }
+                }
+            } else {
+                let headers = self.inner.batch_block_header(missing_heights.clone())?;
+                for (height, header) in missing_heights.into_iter().zip(headers) {
+                    cache.insert(height, header);
                 }
             }
 
-            if !missing_heights.is_empty() {
-                let headers = self.inner.batch_block_header(missing_heights.clone())?;
-                for (height, header) in missing_heights.into_iter().zip(headers) {
-                    height_to_hash.insert(height, header.block_hash());
-                    cache.insert(height, header);
-                }
+            for &height in &needed_heights {
+                let hash = cache
+                    .get(&height)
+                    .expect("all needed heights populated above")
+                    .block_hash();
+                height_to_hash.insert(height, hash);
             }
         }
 
@@ -582,11 +608,21 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
             let mut valid =
                 electrum_client::utils::validate_merkle_proof(&txid, &header.merkle_root, &proof);
             if !valid {
-                header = self.inner.block_header(height)?;
-                self.block_header_cache
-                    .lock()
-                    .unwrap()
-                    .insert(height as u32, header);
+                // The cached header is stale (e.g. a re-org); re-fetch and re-verify.
+                let refetched = if verify {
+                    header_checkpoints::fetch_verified_headers(&self.inner, height as u32)?
+                } else {
+                    vec![(height as u32, self.inner.block_header(height)?)]
+                };
+                {
+                    let mut cache = self.block_header_cache.lock().unwrap();
+                    for (h, fetched) in refetched {
+                        cache.insert(h, fetched);
+                    }
+                    header = *cache
+                        .get(&(height as u32))
+                        .expect("re-fetched header just inserted");
+                }
                 valid = electrum_client::utils::validate_merkle_proof(
                     &txid,
                     &header.merkle_root,
@@ -854,7 +890,8 @@ mod test {
         env.wait_until_electrum_sees_block(Duration::from_secs(6))?;
 
         // Calling `batch_fetch_anchors` should fetch new header, replacing the pre-reorg header.
-        let anchors = electrum_client.batch_fetch_anchors(&[(txid, height as usize)])?;
+        // `verify` is false: regtest is not mainnet, so checkpoint verification is skipped.
+        let anchors = electrum_client.batch_fetch_anchors(&[(txid, height as usize)], false)?;
         assert_eq!(anchors.len(), 1);
 
         let new_header = electrum_client.inner.block_header(height as usize)?;
